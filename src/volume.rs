@@ -13,7 +13,10 @@ use windows::Win32::{
 use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        Graphics::Gdi::{COLOR_WINDOW, DEFAULT_GUI_FONT, GetStockObject},
+        Graphics::Gdi::{
+            COLOR_BTNFACE, DEFAULT_GUI_FONT, GetMonitorInfoW, GetStockObject,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
         System::{LibraryLoader::GetModuleHandleW, SystemServices::SS_RIGHT},
         UI::{
             Controls::{
@@ -48,7 +51,7 @@ pub fn register() -> bool {
             hInstance: GetModuleHandleW(null()),
             lpfnWndProc: Some(proc),
             lpszClassName: CLASS,
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         }) != 0
@@ -100,13 +103,31 @@ pub fn open(owner: HWND, widget: HWND) {
         let scale = |x| x * dpi / 96;
         let width = scale(280);
         let height = scale(86);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut x = anchor.right - width;
+        let mut y = anchor.top - height - scale(6);
+        if GetMonitorInfoW(
+            MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST),
+            &mut info,
+        ) != 0
+        {
+            let work = info.rcWork;
+            x = x.clamp(work.left, (work.right - width).max(work.left));
+            if y < work.top {
+                y = anchor.bottom + scale(6);
+            }
+            y = y.clamp(work.top, (work.bottom - height).max(work.top));
+        }
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT,
             CLASS,
             w!("Output volume"),
             WS_POPUP | WS_BORDER,
-            anchor.right - width,
-            (anchor.top - height - scale(6)).max(0),
+            x,
+            y,
             width,
             height,
             owner,

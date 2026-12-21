@@ -10,7 +10,7 @@ use windows_sys::{
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
-            COLOR_WINDOW, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_NORMAL, GetMonitorInfoW,
+            COLOR_BTNFACE, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_NORMAL, GetMonitorInfoW,
             HFONT, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromWindow,
         },
         System::LibraryLoader::GetModuleHandleW,
@@ -46,7 +46,7 @@ pub fn register() -> bool {
             hInstance: GetModuleHandleW(null()),
             lpfnWndProc: Some(proc),
             lpszClassName: CLASS,
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         }) != 0
