@@ -47,6 +47,7 @@ struct Area {
     width: i32,
     height: i32,
     device: [u16; 32],
+    gap: Option<(i32, i32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -301,7 +302,7 @@ fn finish_drag(hwnd: HWND, press: Press, cursor: POINT) {
                 .find(|a| a.bar == unsafe { GetWindow(hwnd, GW_OWNER) })
         });
     if let Some(area) = target {
-        let offset = (cursor.x - press.grab).clamp(area.first, area.last) - area.first;
+        let offset = snap(*area, cursor.x - press.grab) - area.first;
         let range = (area.last - area.first).max(1);
         let fraction = (i64::from(offset) * i64::from(u16::MAX) / i64::from(range)) as u16;
         CONFIG.with_borrow_mut(|c| {
@@ -502,8 +503,24 @@ fn sync(preferred: Option<Area>) {
     }
 }
 
-fn place(hwnd: HWND, area: Area, x: i32) {
+fn snap(area: Area, x: i32) -> i32 {
     let x = x.clamp(area.first, area.last);
+    if let Some((before, after)) = area.gap
+        && x > before
+        && x < after
+    {
+        if x - before <= after - x {
+            before
+        } else {
+            after
+        }
+    } else {
+        x
+    }
+}
+
+fn place(hwnd: HWND, area: Area, x: i32) {
+    let x = snap(area, x);
     unsafe {
         let existing = rect(hwnd);
         let same_size = existing
@@ -573,7 +590,7 @@ fn area(bar: HWND) -> Option<Area> {
         if height < scale(15) || visible < height {
             return None;
         }
-        let mut edge = [
+        let edge = [
             w!("TrayNotifyWnd"),
             w!("ClockButton"),
             w!("TrayClockWClass"),
@@ -585,19 +602,29 @@ fn area(bar: HWND) -> Option<Area> {
         .min()
         .or_else(|| crate::tray_bounds::tray_left(bar, screen))?
         .min(monitor.right);
+        let spacing = scale(6);
+        let mut first = screen.left.max(monitor.left) + spacing;
+        let mut last = edge - spacing - width;
+        let mut gap = None;
         let netspeed = FindWindowW(w!("NetSpeed.Widget"), null());
         if !netspeed.is_null()
             && IsWindowVisible(netspeed) != 0
             && let Some(bounds) = rect(netspeed)
-            && bounds.left > screen.left
-            && bounds.right <= edge
+            && bounds.right > screen.left
+            && bounds.left < edge
             && bounds.bottom > screen.top
             && bounds.top < screen.bottom
         {
-            edge = bounds.left;
+            let before = bounds.left - spacing - width;
+            let after = bounds.right + spacing;
+            if before < first {
+                first = first.max(after);
+            } else if after > last {
+                last = last.min(before);
+            } else {
+                gap = Some((before, after));
+            }
         }
-        let first = screen.left.max(monitor.left) + scale(6);
-        let last = edge - scale(6) - width;
         (last >= first).then_some(Area {
             bar,
             screen,
@@ -606,6 +633,7 @@ fn area(bar: HWND) -> Option<Area> {
             width,
             height,
             device: info.szDevice,
+            gap,
             top: (screen.top + (bar_height - height) / 2)
                 .clamp(screen_y, screen_y + visible - height),
         })
