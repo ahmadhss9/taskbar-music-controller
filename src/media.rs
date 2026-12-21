@@ -1,7 +1,5 @@
-use crate::config::wide;
+use crate::app_logo::{self, Icon};
 use std::{
-    path::Path,
-    ptr::null_mut,
     sync::mpsc::{self, Receiver, Sender},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -14,24 +12,7 @@ use windows::{
     },
     Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
 };
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
-    System::{
-        Com::CoTaskMemFree,
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-            TH32CS_SNAPPROCESS,
-        },
-        Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
-    },
-    UI::{
-        Shell::{
-            SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_PIDL, SHGetFileInfoW,
-            SHParseDisplayName,
-        },
-        WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP},
-    },
-};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const READY: u32 = WM_APP + 1;
 
@@ -166,18 +147,6 @@ impl Timeline {
     }
 }
 
-// Shell icon ownership transfers across the channel, then lives on the UI thread.
-#[derive(Default)]
-pub struct Icon(pub usize);
-
-impl Drop for Icon {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe { DestroyIcon(self.0 as HICON) };
-        }
-    }
-}
-
 struct Entry {
     key: usize,
     session: Session,
@@ -241,14 +210,7 @@ impl State {
                 .SourceAppUserModelId()
                 .map(|id| id.to_string())
                 .unwrap_or_default();
-            let name = shell_info(&app_id, SHGFI_DISPLAYNAME)
-                .map(|info| {
-                    String::from_utf16_lossy(&info.szDisplayName)
-                        .trim_end_matches('\0')
-                        .to_owned()
-                })
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| app_name(&app_id));
+            let name = app_logo::name(&app_id);
             let tx = events.clone();
             let track_event = session
                 .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
@@ -327,9 +289,7 @@ impl State {
 
         if let Some(entry) = entry {
             if changed {
-                snapshot.icon = Icon(
-                    shell_info(&entry.app_id, SHGFI_ICON).map_or(0, |info| info.hIcon as usize),
-                );
+                snapshot.icon = app_logo::resolve(&entry.app_id);
             }
             if changed || refresh_track {
                 let updated = track(&entry.session);
@@ -492,93 +452,4 @@ fn control(session: &Session, action: Control) {
         }
     };
     let _ = op.and_then(|op| op.join());
-}
-
-fn shell_info(id: &str, flags: u32) -> Option<SHFILEINFOW> {
-    if id.is_empty() {
-        return None;
-    }
-    let mut info = SHFILEINFOW::default();
-    unsafe {
-        let size = std::mem::size_of_val(&info) as u32;
-        if Path::new(id).is_absolute() {
-            return (SHGetFileInfoW(wide(id).as_ptr(), 0, &mut info, size, flags) != 0)
-                .then_some(info);
-        }
-        let mut item = null_mut();
-        if SHParseDisplayName(
-            wide(format!("shell:AppsFolder\\{id}")).as_ptr(),
-            null_mut(),
-            &mut item,
-            0,
-            null_mut(),
-        ) < 0
-        {
-            let path = process_path(id)?;
-            return (SHGetFileInfoW(path.as_ptr(), 0, &mut info, size, flags) != 0).then_some(info);
-        }
-        let found = SHGetFileInfoW(item.cast(), 0, &mut info, size, flags | SHGFI_PIDL) != 0;
-        CoTaskMemFree(item.cast());
-        found.then_some(info)
-    }
-}
-
-fn process_path(id: &str) -> Option<Vec<u16>> {
-    if id.contains(['!', ':', '/', '\\']) {
-        return None;
-    }
-    let name = id.to_ascii_lowercase();
-    let image = if name == "microsoft.microsoftedge" {
-        "msedge.exe".to_owned()
-    } else if name.ends_with(".exe") {
-        name
-    } else {
-        format!("{name}.exe")
-    };
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snapshot == INVALID_HANDLE_VALUE {
-            return None;
-        }
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snapshot, &mut entry);
-        let mut found = None;
-        while more != 0 {
-            let exe = String::from_utf16_lossy(&entry.szExeFile);
-            if exe.trim_end_matches('\0').eq_ignore_ascii_case(&image) {
-                let process =
-                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
-                if !process.is_null() {
-                    let mut path = [0u16; 1024];
-                    let mut len = path.len() as u32;
-                    let ok =
-                        QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0;
-                    CloseHandle(process);
-                    if ok {
-                        found = Some(path[..=len as usize].to_vec());
-                        break;
-                    }
-                }
-            }
-            more = Process32NextW(snapshot, &mut entry);
-        }
-        CloseHandle(snapshot);
-        found
-    }
-}
-
-fn app_name(id: &str) -> String {
-    let name = id.rsplit(['\\', '/']).next().unwrap_or(id);
-    let short = name.split('_').next().unwrap_or(name);
-    short
-        .strip_suffix(".exe")
-        .unwrap_or(short)
-        .split('!')
-        .next()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("Media app")
-        .to_owned()
 }

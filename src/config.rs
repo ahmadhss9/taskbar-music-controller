@@ -17,10 +17,11 @@ pub enum Theme {
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub enum Finish {
-    Solid,
     #[default]
+    Solid,
     Glass,
     Translucent,
+    Borderless,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,7 +34,6 @@ pub struct Config {
     pub width: u16,
     pub text_size: u16,
     pub accent: u32,
-    pub app_icon: bool,
     pub track_details: bool,
     pub hide_idle: bool,
     pub position: Option<(String, u16)>,
@@ -43,13 +43,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: Theme::System,
-            finish: Finish::Glass,
+            finish: Finish::Solid,
             opacity: 100,
             scale: 100,
-            width: 228,
+            width: 196,
             text_size: 12,
             accent: 0x80C9EA,
-            app_icon: true,
             track_details: false,
             hide_idle: false,
             position: None,
@@ -78,7 +77,7 @@ impl Config {
             .unwrap_or_default();
         config.opacity = config.opacity.clamp(40, 100);
         config.scale = config.scale.clamp(50, 150);
-        config.width = config.width.clamp(200, 360);
+        config.width = config.width.clamp(144, 400);
         config.text_size = config.text_size.clamp(9, 15);
         config.accent &= 0xFFFFFF;
         config

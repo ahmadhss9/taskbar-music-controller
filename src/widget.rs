@@ -1,5 +1,5 @@
 use crate::{
-    config::{CONFIG, Finish, wide},
+    config::{CONFIG, Finish, Theme, wide},
     icons::{self, Glyph},
     media::Control,
     surface::{self, SAMPLES},
@@ -22,7 +22,6 @@ use windows_sys::{
     w,
 };
 
-pub const COMPACT_WIDTH: i32 = 196;
 pub const HEIGHT: i32 = 40;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +59,7 @@ impl Layout {
             divider + 3 * unit
         };
         let right = (width - (height / 9).max(2 * unit)).max(left + 4 * unit);
-        let pad = ((right - left) / 9).max(2 * unit);
+        let transport = right - left;
         Self {
             height,
             divider,
@@ -68,8 +67,9 @@ impl Layout {
             controls_right: right,
             row: height * 39 / 100,
             rail_y: height * 80 / 100,
-            rail_left: left + pad,
-            rail_right: right - pad,
+
+            rail_left: left + transport / 8,
+            rail_right: left + transport * 5 / 8,
         }
     }
 
@@ -80,12 +80,14 @@ impl Layout {
     fn target(&self, x: i32, y: i32) -> Target {
         if x < self.controls_left {
             Target::Source
-        } else if y >= (self.row + self.rail_y) / 2 + 2 {
-            Target::Timeline
         } else {
             let index = ((x - self.controls_left) * 4 / (self.controls_right - self.controls_left))
                 .clamp(0, 3) as usize;
-            CONTROLS[index]
+            if index < 3 && y >= (self.row + self.rail_y) / 2 + 2 {
+                Target::Timeline
+            } else {
+                CONTROLS[index]
+            }
         }
     }
 
@@ -142,23 +144,53 @@ pub fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut r);
     }
     if r.right > 0 && r.bottom > 0 {
-        let radius = (r.bottom * 22 / 100).max(4);
-        let opacity = CONFIG.with_borrow(|c| {
+        let (opacity, panel, borderless) = CONFIG.with_borrow(|c| {
+            let borderless = matches!(c.finish, Finish::Borderless);
             let preset = match c.finish {
-                Finish::Solid => 100,
+                Finish::Solid | Finish::Borderless => 100,
                 Finish::Glass => 91,
                 Finish::Translucent => 77,
             };
-            (u16::from(c.opacity) * preset / 100).max(1) as u8
+            let native = (borderless || matches!(c.theme, Theme::System))
+                .then(taskbar::background_color)
+                .flatten();
+            let panel = native.unwrap_or_else(|| if c.light() { 0xf3f3f3 } else { 0x202020 });
+            (
+                (u16::from(c.opacity) * preset / 100).max(1) as u8,
+                panel,
+                borderless,
+            )
         });
+        let radius = if borderless {
+            0
+        } else {
+            (r.bottom * 22 / 100).max(4)
+        };
+        let preview = taskbar::seek_preview();
+        let progress = SNAPSHOT
+            .with_borrow(|state| preview.or_else(|| state.timeline.as_ref().map(|t| t.fraction())));
+        let volume = volume::feedback();
+        let hover = HOVER.get();
         surface::present(
             hwnd,
             r.right,
             r.bottom,
             radius,
             opacity,
-            |dc, width, height| {
-                draw(dc, width, height, radius * SAMPLES, SAMPLES);
+            borderless.then_some(panel),
+            |dc, width, height, matte| {
+                draw(
+                    dc,
+                    width,
+                    height,
+                    radius * SAMPLES,
+                    panel,
+                    matte,
+                    progress,
+                    preview.is_some(),
+                    volume,
+                    hover,
+                );
             },
         );
     }
@@ -186,110 +218,91 @@ struct Palette {
     divider: u32,
     track: u32,
     hover: u32,
-    badge: [u32; 2],
     play: u32,
     accent: u32,
 }
 
 impl Palette {
-    fn new(light: bool, accent: u32) -> Self {
-        if light {
-            Self {
-                panel: 0xF4F6FA,
-                border: 0xD8E0EC,
-                text: 0x26364C,
-                quiet: 0x5D6D82,
-                disabled: 0x8793A5,
-                divider: 0xD9E1ED,
-                track: 0xD5DDE9,
-                hover: 0xE4EBF5,
-                badge: [0xE2EAF8, 0xD5E4F9],
-                play: mix(0xE3EBF7, accent, 24),
-                accent: mix(0x1C4B7B, accent, 28),
-            }
-        } else {
-            Self {
-                panel: 0x222836,
-                border: 0x40495D,
-                text: 0xEEF3FB,
-                quiet: 0xBCC7D8,
-                disabled: 0x838D9F,
-                divider: 0x3C465B,
-                track: 0x505B70,
-                hover: 0x38455C,
-                badge: [0x304764, 0x3C4772],
-                play: mix(0x354358, accent, 17),
-                accent: mix(0xBCD4FB, accent, 62),
-            }
+    fn new(panel: u32, accent: u32) -> Self {
+        let light = (panel >> 16) * 3 + (panel >> 8 & 255) * 6 + (panel & 255) >= 1400;
+        let text = if light { 0x202020 } else { 0xf4f4f4 };
+        Self {
+            panel,
+            text,
+            border: mix(panel, text, 13),
+            quiet: mix(panel, text, 71),
+            disabled: mix(panel, text, 44),
+            divider: mix(panel, text, 16),
+            track: mix(panel, text, 25),
+            hover: mix(panel, text, 12),
+            play: mix(panel, text, 16),
+            accent: mix(
+                if light { 0x163e6a } else { 0xe8f3ff },
+                accent,
+                if light { 28 } else { 58 },
+            ),
         }
     }
 }
 
-fn draw(dc: HDC, width: i32, height: i32, radius: i32, unit: i32) {
+fn draw(
+    dc: HDC,
+    width: i32,
+    height: i32,
+    radius: i32,
+    panel: u32,
+    matte: Option<u32>,
+    progress: Option<f64>,
+    scrubbing: bool,
+    volume: Option<u8>,
+    status: Option<Target>,
+) {
     CONFIG.with_borrow(|cfg| {
         SNAPSHOT.with_borrow(|state| unsafe {
-            let light = cfg.light();
-            let p = Palette::new(light, cfg.accent);
-            fill(
-                dc,
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                },
-                rgb(p.border),
-            );
-            let panel = match cfg.finish {
-                Finish::Solid => [p.panel; 2],
-                Finish::Glass => [
-                    mix(
-                        p.panel,
-                        if light { 0xFFFFFF } else { 0x9BB0D6 },
-                        if light { 74 } else { 17 },
-                    ),
-                    mix(
-                        p.panel,
-                        if light { 0xA7C0E9 } else { 0x141929 },
-                        if light { 18 } else { 33 },
-                    ),
-                ],
-                Finish::Translucent => {
-                    [mix(p.panel, if light { 0xFFFFFF } else { 0x101725 }, 16); 2]
-                }
+            let unit = SAMPLES;
+            let p = Palette::new(panel, cfg.accent);
+            let bounds = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
             };
-            gradient(
-                dc,
-                RECT {
-                    left: unit,
-                    top: unit,
-                    right: width - unit,
-                    bottom: height - unit,
-                },
-                ((radius - unit) * 2).max(1),
-                panel,
-                GRADIENT_FILL_RECT_V,
-            );
+            fill(dc, bounds, rgb(matte.unwrap_or(p.border)));
+            if matte.is_none() {
+                rounded(
+                    dc,
+                    RECT {
+                        left: unit,
+                        top: unit,
+                        right: width - unit,
+                        bottom: height - unit,
+                    },
+                    ((radius - unit) * 2).max(1),
+                    rgb(p.panel),
+                );
+            }
 
             let layout = Layout::new(width, height, cfg.track_details, unit);
-            let status = HOVER.get();
             let sx = height / 2 + unit / 2;
             let sy = height / 2;
-            let radius = height * 34 / 100;
-            let square = RECT {
-                left: sx - radius,
-                top: sy - radius,
-                right: sx + radius,
-                bottom: sy + radius,
-            };
-            let badge = if status == Some(Target::Source) {
-                p.badge.map(|shade| mix(shade, p.accent, 19))
-            } else {
-                p.badge
-            };
-            gradient(dc, square, height * 30 / 100, badge, GRADIENT_FILL_RECT_V);
-            if cfg.app_icon && state.icon.0 != 0 {
-                let size = height * 50 / 100;
+            if status == Some(Target::Source) {
+                let r = height * 35 / 100;
+                rounded(
+                    dc,
+                    RECT {
+                        left: sx - r,
+                        top: sy - r,
+                        right: sx + r,
+                        bottom: sy + r,
+                    },
+                    height * 28 / 100,
+                    rgb(p.hover),
+                );
+            }
+            if state.selected.is_none() {
+                icons::draw(dc, Glyph::Music, sx, sy, height * 48 / 100, rgb(p.text));
+            } else if state.icon.0 != 0 {
+                let size = height * 66 / 100;
                 DrawIconEx(
                     dc,
                     sx - size / 2,
@@ -302,24 +315,42 @@ fn draw(dc: HDC, width: i32, height: i32, radius: i32, unit: i32) {
                     DI_NORMAL,
                 );
             } else {
-                icons::draw(dc, Glyph::Music, sx, sy, height * 44 / 100, rgb(p.text));
+                let letter = state
+                    .name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .unwrap_or('A');
+                let text = letter.to_uppercase().collect::<String>();
+                let r = height / 4;
+                let bounds = RECT {
+                    left: sx - r,
+                    top: sy - r,
+                    right: sx + r,
+                    bottom: sy + r,
+                };
+                rounded(dc, bounds, height * 21 / 100, rgb(p.hover));
+                label(
+                    dc,
+                    &text,
+                    rgb(p.text),
+                    height * 33 / 100,
+                    FW_SEMIBOLD,
+                    DT_CENTER,
+                    bounds,
+                );
             }
-            if state.sources.len() > 1 {
-                let x = square.right - 2 * unit;
-                let y = square.bottom - 2 * unit;
-                circle(dc, x, y, 3 * unit, rgb(p.panel));
-                circle(dc, x, y, 2 * unit, rgb(p.accent));
+            if matte.is_none() {
+                fill(
+                    dc,
+                    RECT {
+                        left: layout.divider,
+                        right: layout.divider + unit,
+                        top: height * 26 / 100,
+                        bottom: height * 74 / 100,
+                    },
+                    rgb(p.divider),
+                );
             }
-            fill(
-                dc,
-                RECT {
-                    left: layout.divider,
-                    right: layout.divider + unit,
-                    top: height * 24 / 100,
-                    bottom: height * 76 / 100,
-                },
-                rgb(p.divider),
-            );
 
             let y = layout.row;
             for (index, &target) in CONTROLS.iter().enumerate() {
@@ -330,7 +361,7 @@ fn draw(dc: HDC, width: i32, height: i32, radius: i32, unit: i32) {
                 };
                 let primary = target == Target::Transport(Control::PlayPause);
                 let hot = status == Some(target) && enabled;
-                if primary || hot {
+                if hot || (primary && matte.is_none()) {
                     let fill = if primary && hot {
                         mix(p.play, p.accent, 22)
                     } else if primary {
@@ -354,9 +385,11 @@ fn draw(dc: HDC, width: i32, height: i32, radius: i32, unit: i32) {
                     Target::Transport(Control::PlayPause) if state.playing => Glyph::Pause,
                     Target::Transport(Control::PlayPause) => Glyph::Play,
                     Target::Volume => {
-                        if let Some(level) = volume::feedback() {
-                            let size = (height * 29 / 100).clamp(6 * unit, 20 * unit);
+                        if let Some(level) = volume {
                             let half = (layout.controls_right - layout.controls_left) / 8;
+                            let size = (height * 29 / 100)
+                                .min(half * 5 / 4)
+                                .clamp(4 * unit, 20 * unit);
                             label(
                                 dc,
                                 &format!("{level}%"),
@@ -382,10 +415,8 @@ fn draw(dc: HDC, width: i32, height: i32, radius: i32, unit: i32) {
 
             let time = state.timeline.as_ref();
             let seekable = time.is_some_and(|time| time.seekable());
-            let preview = taskbar::seek_preview();
-            let active = seekable && (preview.is_some() || status == Some(Target::Timeline));
-            let position = preview.or_else(|| time.map(|time| time.fraction()));
-            timeline(dc, &layout, &p, position, seekable, active, unit);
+            let active = seekable && (scrubbing || status == Some(Target::Timeline));
+            timeline(dc, &layout, &p, progress, seekable, active, unit);
 
             if cfg.track_details {
                 let left = layout.divider + (height / 5).max(5 * unit);
@@ -505,56 +536,6 @@ unsafe fn fill(dc: HDC, bounds: RECT, color: u32) {
         let brush = CreateSolidBrush(color);
         FillRect(dc, &bounds, brush);
         DeleteObject(brush);
-    }
-}
-
-unsafe fn gradient(dc: HDC, bounds: RECT, round: i32, shades: [u32; 2], direction: GRADIENT_FILL) {
-    unsafe {
-        if shades[0] == shades[1] {
-            rounded(dc, bounds, round, rgb(shades[0]));
-            return;
-        }
-        let region = CreateRoundRectRgn(
-            bounds.left,
-            bounds.top,
-            bounds.right,
-            bounds.bottom,
-            round,
-            round,
-        );
-        if region.is_null() {
-            return;
-        }
-        let saved = SaveDC(dc);
-        if saved != 0 {
-            ExtSelectClipRgn(dc, region, RGN_AND);
-            let vertex = |x, y, shade: u32| TRIVERTEX {
-                x,
-                y,
-                Red: ((shade >> 16) & 255) as u16 * 256,
-                Green: ((shade >> 8) & 255) as u16 * 256,
-                Blue: (shade & 255) as u16 * 256,
-                Alpha: 0,
-            };
-            let vertices = [
-                vertex(bounds.left, bounds.top, shades[0]),
-                vertex(bounds.right, bounds.bottom, shades[1]),
-            ];
-            let mesh = GRADIENT_RECT {
-                UpperLeft: 0,
-                LowerRight: 1,
-            };
-            GdiGradientFill(
-                dc,
-                vertices.as_ptr(),
-                2,
-                (&mesh as *const GRADIENT_RECT).cast(),
-                1,
-                direction,
-            );
-            RestoreDC(dc, saved);
-        }
-        DeleteObject(region);
     }
 }
 

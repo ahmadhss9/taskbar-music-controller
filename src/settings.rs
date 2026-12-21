@@ -29,7 +29,6 @@ const WIDTH: i32 = 13;
 const TEXT: i32 = 14;
 const OPACITY: i32 = 15;
 const ACCENT: i32 = 16;
-const ICON: i32 = 17;
 const DETAILS: i32 = 18;
 const HIDE: i32 = 19;
 const STARTUP: i32 = 20;
@@ -72,7 +71,7 @@ pub fn open(owner: HWND) {
                 left: 0,
                 top: 0,
                 right: scale(400),
-                bottom: scale(417),
+                bottom: scale(396),
             };
             AdjustWindowRectExForDpi(&mut bounds, style, 0, ex, dpi);
             let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
@@ -195,13 +194,18 @@ fn build(hwnd: HWND) {
                 w!("Colors"),
                 16,
                 THEME,
-                [w!("Follow Windows"), w!("Dark"), w!("Light")],
+                &[w!("Follow Windows"), w!("Dark"), w!("Light")][..],
             ),
             (
                 w!("Finish"),
                 47,
                 FINISH,
-                [w!("Solid"), w!("Glass"), w!("Translucent")],
+                &[
+                    w!("Solid"),
+                    w!("Glass"),
+                    w!("Translucent"),
+                    w!("Borderless"),
+                ][..],
             ),
         ] {
             add(w!("STATIC"), label, 0, left, y + 3, 150, 23, 0);
@@ -212,16 +216,16 @@ fn build(hwnd: HWND) {
                 212,
                 y,
                 167,
-                102,
+                122,
                 id,
             );
-            for option in options {
+            for &option in options {
                 SendMessageW(combo, CB_ADDSTRING, 0, option as _);
             }
         }
         for (index, (name, id)) in [
             (w!("Widget scale (%)"), SIZE),
-            (w!("Expanded width (px)"), WIDTH),
+            (w!("Width (px at 100%)"), WIDTH),
             (w!("Track text size (px)"), TEXT),
             (w!("Opacity (%)"), OPACITY),
             (w!("Accent color"), ACCENT),
@@ -235,7 +239,6 @@ fn build(hwnd: HWND) {
             add(w!("EDIT"), w!(""), style, 212, y, 167, 24, id);
         }
         for (index, (label, id)) in [
-            (w!("Show source app icon"), ICON),
             (w!("Show track title and artist"), DETAILS),
             (w!("Hide when no media app is available"), HIDE),
             (w!("Start when I sign in"), STARTUP),
@@ -259,7 +262,7 @@ fn build(hwnd: HWND) {
             w!("Defaults"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             left,
-            372,
+            346,
             83,
             30,
             DEFAULTS as i32,
@@ -269,7 +272,7 @@ fn build(hwnd: HWND) {
             w!("Cancel"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             215,
-            372,
+            346,
             78,
             30,
             2,
@@ -279,7 +282,7 @@ fn build(hwnd: HWND) {
             w!("Save"),
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             301,
-            372,
+            346,
             78,
             30,
             1,
@@ -299,6 +302,7 @@ fn fill(hwnd: HWND, c: &Config) {
             Finish::Solid => 0,
             Finish::Glass => 1,
             Finish::Translucent => 2,
+            Finish::Borderless => 3,
         };
         SendDlgItemMessageW(hwnd, THEME, CB_SETCURSEL, theme, 0);
         SendDlgItemMessageW(hwnd, FINISH, CB_SETCURSEL, finish, 0);
@@ -312,7 +316,6 @@ fn fill(hwnd: HWND, c: &Config) {
             SetDlgItemTextW(hwnd, id, wide(value).as_ptr());
         }
         for (id, enabled) in [
-            (ICON, c.app_icon),
             (DETAILS, c.track_details),
             (HIDE, c.hide_idle),
             (STARTUP, config::startup_enabled()),
@@ -339,7 +342,7 @@ fn save(hwnd: HWND) -> Result<(), String> {
     };
     let checked = |id| unsafe { SendDlgItemMessageW(hwnd, id, BM_GETCHECK, 0, 0) == 1 };
     next.scale = number(SIZE, 50, 150, "Widget scale")?;
-    next.width = number(WIDTH, 200, 360, "Expanded width")?;
+    next.width = number(WIDTH, 144, 400, "Width")?;
     next.text_size = number(TEXT, 9, 15, "Track text size")?;
     next.opacity = number(OPACITY, 40, 100, "Opacity")? as u8;
     let value = text(ACCENT);
@@ -354,11 +357,11 @@ fn save(hwnd: HWND) -> Result<(), String> {
         _ => Theme::System,
     };
     next.finish = match unsafe { SendDlgItemMessageW(hwnd, FINISH, CB_GETCURSEL, 0, 0) } {
-        0 => Finish::Solid,
+        1 => Finish::Glass,
         2 => Finish::Translucent,
-        _ => Finish::Glass,
+        3 => Finish::Borderless,
+        _ => Finish::Solid,
     };
-    next.app_icon = checked(ICON);
     next.track_details = checked(DETAILS);
     next.hide_idle = checked(HIDE);
 

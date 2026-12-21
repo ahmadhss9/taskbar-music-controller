@@ -15,8 +15,8 @@ use windows_sys::{
             WPARAM,
         },
         Graphics::Gdi::{
-            GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONULL, MONITORINFOEXW,
-            MonitorFromWindow,
+            GetDC, GetMonitorInfoW, GetPixel, InvalidateRect, MONITOR_DEFAULTTONULL,
+            MONITORINFOEXW, MonitorFromWindow, ReleaseDC,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
         UI::{
@@ -59,6 +59,13 @@ struct Area {
 }
 
 #[derive(Clone, Copy)]
+struct Backdrop {
+    bar: HWND,
+    rect: RECT,
+    rgb: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
 struct Press {
     start: POINT,
     grab: i32,
@@ -80,6 +87,7 @@ thread_local! {
     static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
     static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
     static PINCH_DISTANCE: Cell<Option<u64>> = const { Cell::new(None) };
+    static BACKDROP: Cell<Option<Backdrop>> = const { Cell::new(None) };
     static MEDIA: RefCell<Option<(Sender<Request>, Receiver<Snapshot>)>> = const { RefCell::new(None) };
     pub static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default());
 }
@@ -189,8 +197,12 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 }
             }
             WM_DISPLAYCHANGE => sync(None),
-            m if m != 0 && m == SHELL_CREATED.get() => sync(None),
-            WM_SETTINGCHANGE | WM_THEMECHANGED | APPLY => {
+            m if m != 0 && m == SHELL_CREATED.get() => {
+                BACKDROP.set(None);
+                sync(None);
+            }
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | APPLY => {
+                BACKDROP.set(None);
                 sync(None);
                 repaint();
             }
@@ -684,8 +696,75 @@ fn snap(area: Area, x: i32) -> i32 {
     }
 }
 
+pub fn background_color() -> Option<u32> {
+    BACKDROP.get().and_then(|backdrop| backdrop.rgb)
+}
+
+fn update_backdrop(area: Area, x: i32) {
+    let bounds = area.screen;
+    if BACKDROP.get().is_some_and(|old| {
+        old.bar == area.bar
+            && old.rect.left == bounds.left
+            && old.rect.right == bounds.right
+            && old.rect.top == bounds.top
+            && old.rect.bottom == bounds.bottom
+    }) {
+        return;
+    }
+    let mut colors = [0u32; 12];
+    let mut count = 0;
+    let height = bounds.bottom - bounds.top;
+    unsafe {
+        let screen = GetDC(null_mut());
+        if !screen.is_null() {
+            let offsets = [height / 5, height * 2 / 5, height * 3 / 4];
+            for offset in offsets {
+                for sample_x in [
+                    x - offset,
+                    x - height - offset,
+                    x + area.width + offset,
+                    x + area.width + height + offset,
+                ] {
+                    let point = POINT {
+                        x: sample_x,
+                        y: bounds.top + height / 6,
+                    };
+                    if point.x <= bounds.left || point.x >= bounds.right {
+                        continue;
+                    }
+                    let hit = WindowFromPoint(point);
+                    if hit != area.bar && GetAncestor(hit, GA_ROOT) != area.bar {
+                        continue;
+                    }
+                    let bgr = GetPixel(screen, point.x, point.y);
+                    if bgr != u32::MAX {
+                        colors[count] =
+                            ((bgr & 255) << 16) | (bgr & 0x00ff00) | ((bgr >> 16) & 255);
+                        count += 1;
+                    }
+                }
+            }
+            ReleaseDC(null_mut(), screen);
+        }
+    }
+    let rgb = if count >= 2 {
+        colors[..count]
+            .sort_unstable_by_key(|rgb| (rgb >> 16) * 3 + (rgb >> 8 & 255) * 6 + (rgb & 255));
+        Some(colors[count / 2])
+    } else {
+        None
+    };
+    BACKDROP.set(Some(Backdrop {
+        bar: area.bar,
+        rect: bounds,
+        rgb,
+    }));
+    repaint();
+}
+
 fn place(hwnd: HWND, area: Area, x: i32) {
     let x = snap(area, x);
+    update_backdrop(area, x);
     unsafe {
         let existing = rect(hwnd);
         let same_size = existing
@@ -744,14 +823,8 @@ fn area(bar: HWND) -> Option<Area> {
         let monitor = info.monitorInfo.rcMonitor;
         let dpi = GetDpiForWindow(bar).max(96) as i32;
         let scale = |value: i32| (value * dpi + 48) / 96;
-        let (width, percentage, details) =
-            CONFIG.with_borrow(|c| (i32::from(c.width), i32::from(c.scale), c.track_details));
-        let width = scale(if details {
-            width
-        } else {
-            widget::COMPACT_WIDTH
-        }) * percentage
-            / 100;
+        let (width, percentage) = CONFIG.with_borrow(|c| (i32::from(c.width), i32::from(c.scale)));
+        let width = scale(width) * percentage / 100;
         let height = (scale(widget::HEIGHT) * percentage / 100).min(bar_height - scale(6));
         let screen_y = screen.top.max(monitor.top);
         let visible = screen.bottom.min(monitor.bottom) - screen_y;

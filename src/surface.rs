@@ -69,7 +69,8 @@ pub fn present(
     height: i32,
     radius: i32,
     opacity: u8,
-    draw: impl FnOnce(HDC, i32, i32),
+    transparent: Option<u32>,
+    draw: impl Fn(HDC, i32, i32, Option<u32>),
 ) {
     let (hi_width, hi_height) = (width * SAMPLES, height * SAMPLES);
     let Some(high) = Dib::new(hi_width, hi_height) else {
@@ -78,12 +79,25 @@ pub fn present(
     let Some(output) = Dib::new(width, height) else {
         return;
     };
-    draw(high.dc, hi_width, hi_height);
+    let white = if transparent.is_some() {
+        let Some(white) = Dib::new(hi_width, hi_height) else {
+            return;
+        };
+        draw(white.dc, hi_width, hi_height, Some(0xffffff));
+        Some(white)
+    } else {
+        None
+    };
+    draw(high.dc, hi_width, hi_height, transparent.map(|_| 0));
     unsafe {
         GdiFlush();
         let source = slice::from_raw_parts(high.pixels, (hi_width * hi_height) as usize);
         let target = slice::from_raw_parts_mut(output.pixels, (width * height) as usize);
-        downsample(source, target, width, height, radius);
+        let second = white
+            .as_ref()
+            .zip(transparent)
+            .map(|(dib, bg)| (slice::from_raw_parts(dib.pixels, source.len()), bg));
+        downsample(source, target, width, height, radius, second);
         let size = SIZE {
             cx: width,
             cy: height,
@@ -109,7 +123,18 @@ pub fn present(
     }
 }
 
-fn downsample(source: &[u32], target: &mut [u32], width: i32, height: i32, radius: i32) {
+fn channels(rgb: u32) -> (u32, u32, u32) {
+    (rgb >> 16 & 255, rgb >> 8 & 255, rgb & 255)
+}
+
+fn downsample(
+    source: &[u32],
+    target: &mut [u32],
+    width: i32,
+    height: i32,
+    radius: i32,
+    transparent: Option<(&[u32], u32)>,
+) {
     let stride = width * SAMPLES;
     let samples = (SAMPLES * SAMPLES) as u32;
     // Double the supersampled coordinates to test each subpixel at its center.
@@ -125,11 +150,27 @@ fn downsample(source: &[u32], target: &mut [u32], width: i32, height: i32, radiu
             for sx in x * SAMPLES..(x + 1) * SAMPLES {
                 let dx = (radius - sx * 2 - 1).max(sx * 2 + 1 - right).max(0);
                 if dx * dx + dy * dy <= radius * radius {
-                    let rgb = source[(sy * stride + sx) as usize];
-                    red += (rgb >> 16) & 255;
-                    green += (rgb >> 8) & 255;
-                    blue += rgb & 255;
-                    coverage += 255;
+                    let sample = (sy * stride + sx) as usize;
+                    let dark = source[sample];
+                    let (r, g, b) = channels(dark);
+                    if let Some((white, backdrop)) = transparent {
+                        // Drawing against black and white recovers the alpha of GDI text and app icons.
+                        let (wr, wg, wb) = channels(white[sample]);
+                        let alpha = 255
+                            - (wr.saturating_sub(r) + wg.saturating_sub(g) + wb.saturating_sub(b))
+                                / 3;
+                        let hit_area = 3u32.saturating_sub(alpha);
+                        let (br, bg, bb) = channels(backdrop);
+                        red += r + br * hit_area / 255;
+                        green += g + bg * hit_area / 255;
+                        blue += b + bb * hit_area / 255;
+                        coverage += alpha + hit_area;
+                    } else {
+                        red += r;
+                        green += g;
+                        blue += b;
+                        coverage += 255;
+                    }
                 }
             }
         }
