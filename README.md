@@ -1,15 +1,17 @@
 # Taskbar Music Controller
 
-Taskbar Music is a native Rust widget for the Windows taskbar. It puts the source app, previous track, play/pause, next track, and output volume in one rounded row. It runs without a notification-area icon.
+Taskbar Music is a native Rust widget for the Windows taskbar. It puts the source app and playback controls in a rounded widget with a seek bar beneath the buttons. It runs without a notification-area icon.
 
 ## Install
 
-Run `TaskbarMusic-Setup-0.1.0-x64.exe` on 64-bit Windows 11 or Windows 10 version 1809 and later. Setup installs for your Windows account and starts the controller at sign-in by default. Uninstall from **Settings → Apps**.
+Run `TaskbarMusic-Setup-0.2.0-x64.exe` on 64-bit Windows 11 or Windows 10 version 1809 and later. Setup installs for your Windows account and starts the controller at sign-in by default. Uninstall from **Settings → Apps**.
 
 ## Controls
 
 - Click the source icon to see media apps that Windows can control. Select an app to keep controlling it, or choose **Follow Windows** to switch automatically. If a selected app closes, the widget returns to automatic selection.
-- Use the transport buttons to control the selected app. Available buttons depend on the app. The speaker button opens a volume slider and mute for the default Windows playback device.
+- Use the transport buttons to control the selected app. Click or drag on the seek bar to jump within a track. Seeking is available when the player provides a timeline and accepts position changes.
+- Hover over the plain speaker icon and scroll the mouse wheel or pinch with two fingers on a compatible touchpad to change the Windows output volume. The percentage replaces the icon briefly as you adjust the volume.
+- Choose **Follow Windows**, **Dark**, or **Light** for the colors. The **Solid**, **Glass**, and **Translucent** finishes work with each color mode.
 - Drag the widget along a horizontal taskbar. Right-click for **Settings**, **Media apps**, **Reset placement**, and **Exit**.
 - In **Settings**, adjust the theme, size, opacity, accent, or source icon. Enable the expanded layout for the title and artist. You can hide the widget while idle or turn off sign-in startup. **Taskbar Music Settings** is also available from Start.
 
