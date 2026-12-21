@@ -34,6 +34,8 @@ const HIDE: i32 = 19;
 const STARTUP: i32 = 20;
 const DEFAULTS: usize = 21;
 const FINISH: i32 = 22;
+const THEME_ACCENT: i32 = 23;
+const HOVER_DETAILS: i32 = 24;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -71,7 +73,7 @@ pub fn open(owner: HWND) {
                 left: 0,
                 top: 0,
                 right: scale(400),
-                bottom: scale(396),
+                bottom: scale(454),
             };
             AdjustWindowRectExForDpi(&mut bounds, style, 0, ex, dpi);
             let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
@@ -189,13 +191,10 @@ fn build(hwnd: HWND) {
             child
         };
         let left = 20;
+        let names = Theme::ALL.map(|theme| wide(theme.label()));
+        let theme_options = names.each_ref().map(|name| name.as_ptr());
         for (label, y, id, options) in [
-            (
-                w!("Colors"),
-                16,
-                THEME,
-                &[w!("Follow Windows"), w!("Dark"), w!("Light")][..],
-            ),
+            (w!("Theme"), 16, THEME, &theme_options[..]),
             (
                 w!("Finish"),
                 47,
@@ -216,7 +215,7 @@ fn build(hwnd: HWND) {
                 212,
                 y,
                 167,
-                122,
+                202,
                 id,
             );
             for &option in options {
@@ -228,7 +227,7 @@ fn build(hwnd: HWND) {
             (w!("Width (px at 100%)"), WIDTH),
             (w!("Track text size (px)"), TEXT),
             (w!("Opacity (%)"), OPACITY),
-            (w!("Accent color"), ACCENT),
+            (w!("Custom accent color"), ACCENT),
         ]
         .into_iter()
         .enumerate()
@@ -239,6 +238,8 @@ fn build(hwnd: HWND) {
             add(w!("EDIT"), w!(""), style, 212, y, 167, 24, id);
         }
         for (index, (label, id)) in [
+            (w!("Use theme accent color"), THEME_ACCENT),
+            (w!("Show track and seek details on hover"), HOVER_DETAILS),
             (w!("Show track title and artist"), DETAILS),
             (w!("Hide when no media app is available"), HIDE),
             (w!("Start when I sign in"), STARTUP),
@@ -262,7 +263,7 @@ fn build(hwnd: HWND) {
             w!("Defaults"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             left,
-            346,
+            404,
             83,
             30,
             DEFAULTS as i32,
@@ -272,7 +273,7 @@ fn build(hwnd: HWND) {
             w!("Cancel"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             215,
-            346,
+            404,
             78,
             30,
             2,
@@ -282,7 +283,7 @@ fn build(hwnd: HWND) {
             w!("Save"),
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             301,
-            346,
+            404,
             78,
             30,
             1,
@@ -293,11 +294,7 @@ fn build(hwnd: HWND) {
 
 fn fill(hwnd: HWND, c: &Config) {
     unsafe {
-        let theme = match c.theme {
-            Theme::System => 0,
-            Theme::Dark => 1,
-            Theme::Light => 2,
-        };
+        let theme = c.theme as usize;
         let finish = match c.finish {
             Finish::Solid => 0,
             Finish::Glass => 1,
@@ -316,6 +313,8 @@ fn fill(hwnd: HWND, c: &Config) {
             SetDlgItemTextW(hwnd, id, wide(value).as_ptr());
         }
         for (id, enabled) in [
+            (THEME_ACCENT, c.uses_theme_accent()),
+            (HOVER_DETAILS, c.hover_details),
             (DETAILS, c.track_details),
             (HIDE, c.hide_idle),
             (STARTUP, config::startup_enabled()),
@@ -351,11 +350,10 @@ fn save(hwnd: HWND) -> Result<(), String> {
         .ok()
         .filter(|_| hex.len() == 6)
         .ok_or("Enter an accent color with six hex digits, such as #80C9EA.")?;
-    next.theme = match unsafe { SendDlgItemMessageW(hwnd, THEME, CB_GETCURSEL, 0, 0) } {
-        1 => Theme::Dark,
-        2 => Theme::Light,
-        _ => Theme::System,
-    };
+    let theme = unsafe { SendDlgItemMessageW(hwnd, THEME, CB_GETCURSEL, 0, 0) };
+    next.theme = Theme::ALL.get(theme as usize).copied().unwrap_or_default();
+    next.theme_accent = Some(checked(THEME_ACCENT));
+    next.hover_details = checked(HOVER_DETAILS);
     next.finish = match unsafe { SendDlgItemMessageW(hwnd, FINISH, CB_GETCURSEL, 0, 0) } {
         1 => Finish::Glass,
         2 => Finish::Translucent,

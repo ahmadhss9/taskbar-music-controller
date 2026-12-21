@@ -135,6 +135,18 @@ impl Timeline {
         ((position - self.start as f64) / (self.end as f64 - self.start as f64)).clamp(0.0, 1.0)
     }
 
+    pub fn display_times(&self, fraction: f64) -> (u64, u64) {
+        let duration = self.end as f64 - self.start as f64;
+        let position = self.target(fraction).map_or_else(
+            || duration * self.fraction(),
+            |target| target as f64 - self.start as f64,
+        );
+        (
+            (position / TICKS_PER_SECOND) as u64,
+            (duration / TICKS_PER_SECOND) as u64,
+        )
+    }
+
     pub fn seekable(&self) -> bool {
         self.seek_range.is_some()
     }

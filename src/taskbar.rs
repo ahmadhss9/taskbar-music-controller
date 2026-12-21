@@ -1,7 +1,7 @@
 use crate::{
-    config::{CONFIG, wide},
+    config::{CONFIG, Theme, wide},
     media::{self, Request, Snapshot},
-    settings, volume, widget,
+    settings, tooltip, volume, widget,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -43,6 +43,7 @@ const WIDGET_CLASS: *const u16 = w!("TaskbarMusic.Widget");
 const OPEN_SETTINGS: u32 = WM_APP + 2;
 pub const APPLY: u32 = WM_APP + 3;
 const VOLUME_FEEDBACK_TIMER: usize = 2;
+const FIRST_THEME_COMMAND: usize = 10;
 const GC_ZOOM: u32 = 1;
 
 #[derive(Clone, Copy)]
@@ -282,6 +283,14 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     return DefWindowProcW(hwnd, msg, wp, lp);
                 }
             }
+            WM_TIMER if wp == tooltip::TIMER => {
+                KillTimer(hwnd, tooltip::TIMER);
+                if PRESS.get().is_none()
+                    && let Some(point) = cursor()
+                {
+                    widget::show_tooltip(hwnd, point);
+                }
+            }
             WM_TIMER if wp == VOLUME_FEEDBACK_TIMER => {
                 if volume::feedback().is_none() {
                     KillTimer(hwnd, VOLUME_FEEDBACK_TIMER);
@@ -295,6 +304,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 PostMessageW(CONTROLLER.get(), WM_DISPLAYCHANGE, 0, 0);
             }
             WM_LBUTTONDOWN => {
+                tooltip::hide(hwnd);
                 if let Some(bounds) = rect(hwnd) {
                     let local = message_point(lp);
                     let cursor = POINT {
@@ -341,6 +351,9 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         }
                     }
                     widget::hover(hwnd, widget::target(hwnd, cursor));
+                    if PRESS.get().is_none() && tooltip::active() {
+                        widget::show_tooltip(hwnd, cursor);
+                    }
                 }
             }
             WM_MOUSELEAVE => widget::hover(hwnd, None),
@@ -380,13 +393,17 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     repaint();
                 }
             }
-            WM_RBUTTONUP => context_menu(hwnd),
+            WM_RBUTTONUP => {
+                tooltip::hide(hwnd);
+                context_menu(hwnd);
+            }
             WM_NCDESTROY => {
                 if WIDGET.get() == hwnd {
                     WIDGET.set(null_mut());
                     PINCH_DISTANCE.set(None);
                     volume::clear();
                     widget::hover(hwnd, None);
+                    tooltip::destroy(hwnd);
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
@@ -427,6 +444,7 @@ pub fn seek_preview() -> Option<f64> {
 
 fn adjust_volume(hwnd: HWND, delta: f32) {
     if PRESS.get().is_none() && volume::adjust(delta) {
+        tooltip::hide(hwnd);
         unsafe { SetTimer(hwnd, VOLUME_FEEDBACK_TIMER, volume::FEEDBACK_MS, None) };
         repaint();
     }
@@ -576,6 +594,18 @@ fn context_menu(widget: HWND) {
         }
         AppendMenuW(menu, MF_STRING, 1, w!("Settings"));
         AppendMenuW(menu, MF_STRING, 2, w!("Media apps"));
+        let themes = CreatePopupMenu();
+        if !themes.is_null() {
+            let selected = CONFIG.with_borrow(|c| c.theme);
+            for (i, theme) in Theme::ALL.into_iter().enumerate() {
+                let label = wide(theme.label());
+                let flags = MF_STRING | if selected == theme { MF_CHECKED } else { 0 };
+                AppendMenuW(themes, flags, FIRST_THEME_COMMAND + i, label.as_ptr());
+            }
+            if AppendMenuW(menu, MF_POPUP, themes as usize, w!("Theme")) == 0 {
+                DestroyMenu(themes);
+            }
+        }
         AppendMenuW(menu, MF_STRING, 3, w!("Reset placement"));
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 4, w!("Exit"));
@@ -591,6 +621,24 @@ fn context_menu(widget: HWND) {
             }
             4 => {
                 PostMessageW(CONTROLLER.get(), WM_CLOSE, 0, 0);
+            }
+            id if id as usize >= FIRST_THEME_COMMAND => {
+                if let Some(&theme) = Theme::ALL.get(id as usize - FIRST_THEME_COMMAND) {
+                    let mut next = CONFIG.with_borrow(Clone::clone);
+                    next.theme = theme;
+                    if let Err(error) = next.save() {
+                        let message = wide(format!("Could not save the theme. {error}"));
+                        MessageBoxW(
+                            CONTROLLER.get(),
+                            message.as_ptr(),
+                            w!("Taskbar Music"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    } else {
+                        CONFIG.replace(next);
+                        repaint();
+                    }
+                }
             }
             _ => {}
         }
@@ -650,6 +698,8 @@ fn sync(preferred: Option<Area>) {
         let mut hwnd = WIDGET.get();
         let Some(area) = chosen.filter(|_| !hidden) else {
             if !hwnd.is_null() {
+                widget::hover(hwnd, None);
+                tooltip::hide(hwnd);
                 ShowWindow(hwnd, SW_HIDE);
             }
             return;

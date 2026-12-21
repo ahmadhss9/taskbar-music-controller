@@ -1,10 +1,10 @@
 use crate::{
-    config::{CONFIG, Finish, Theme, wide},
+    config::{CONFIG, Finish, wide},
     icons::{self, Glyph},
     media::Control,
     surface::{self, SAMPLES},
     taskbar::{self, SNAPSHOT},
-    volume,
+    tooltip, volume,
 };
 use std::{
     cell::Cell,
@@ -121,6 +121,10 @@ pub fn seek_fraction(hwnd: HWND, screen_x: i32) -> Option<f64> {
 
 pub fn hover(hwnd: HWND, next: Option<Target>) {
     if HOVER.replace(next) != next {
+        tooltip::arm(
+            hwnd,
+            next.is_some() && CONFIG.with_borrow(|c| c.hover_details),
+        );
         unsafe {
             if next.is_some() {
                 let mut event = TRACKMOUSEEVENT {
@@ -136,6 +140,77 @@ pub fn hover(hwnd: HWND, next: Option<Target>) {
     }
 }
 
+pub fn show_tooltip(hwnd: HWND, point: POINT) {
+    if !CONFIG.with_borrow(|c| c.hover_details) {
+        return;
+    }
+    let Some(target) = target(hwnd, point) else {
+        return;
+    };
+    if Some(target) != HOVER.get() {
+        return;
+    }
+    let time_hint = if target == Target::Timeline {
+        seek_fraction(hwnd, point.x)
+    } else {
+        None
+    };
+    let text = SNAPSHOT.with_borrow(|state| {
+        let limit = |value: &str, max| {
+            value
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(max)
+                .collect::<String>()
+        };
+        match target {
+            Target::Source if !state.track.title.is_empty() => {
+                let title = limit(&state.track.title, 110);
+                let subtitle = if state.track.artist.is_empty() {
+                    limit(&state.name, 54)
+                } else {
+                    format!(
+                        "{} · {}",
+                        limit(&state.track.artist, 65),
+                        limit(&state.name, 42)
+                    )
+                };
+                format!("{title}\r\n{subtitle}")
+            }
+            Target::Source if state.selected.is_some() => limit(&state.name, 90),
+            Target::Source => "Choose a media app".to_owned(),
+            Target::Transport(Control::Previous) => "Previous track".to_owned(),
+            Target::Transport(Control::PlayPause) if state.playing => "Pause".to_owned(),
+            Target::Transport(Control::PlayPause) => "Play".to_owned(),
+            Target::Transport(Control::Next) => "Next track".to_owned(),
+            Target::Volume => "Scroll or pinch to adjust volume".to_owned(),
+            Target::Timeline => {
+                let Some((position, duration)) = state
+                    .timeline
+                    .as_ref()
+                    .zip(time_hint)
+                    .map(|(line, fraction)| line.display_times(fraction))
+                else {
+                    return String::new();
+                };
+                format!("{} / {}", timestamp(position), timestamp(duration))
+            }
+        }
+    });
+    if !text.is_empty() {
+        tooltip::show(hwnd, point, &text);
+    }
+}
+
+fn timestamp(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    if hours == 0 {
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    } else {
+        format!("{hours}:{:02}:{:02}", seconds / 60 % 60, seconds % 60)
+    }
+}
+
 pub fn paint(hwnd: HWND) {
     let mut paint = PAINTSTRUCT::default();
     let mut r = RECT::default();
@@ -144,20 +219,18 @@ pub fn paint(hwnd: HWND) {
         GetClientRect(hwnd, &mut r);
     }
     if r.right > 0 && r.bottom > 0 {
-        let (opacity, panel, borderless) = CONFIG.with_borrow(|c| {
+        let (opacity, panel, accent, borderless) = CONFIG.with_borrow(|c| {
             let borderless = matches!(c.finish, Finish::Borderless);
             let preset = match c.finish {
                 Finish::Solid | Finish::Borderless => 100,
                 Finish::Glass => 91,
                 Finish::Translucent => 77,
             };
-            let native = (borderless || matches!(c.theme, Theme::System))
-                .then(taskbar::background_color)
-                .flatten();
-            let panel = native.unwrap_or_else(|| if c.light() { 0xf3f3f3 } else { 0x202020 });
+            let (panel, accent) = c.colors(taskbar::background_color());
             (
                 (u16::from(c.opacity) * preset / 100).max(1) as u8,
                 panel,
+                accent,
                 borderless,
             )
         });
@@ -184,7 +257,7 @@ pub fn paint(hwnd: HWND) {
                     width,
                     height,
                     radius * SAMPLES,
-                    panel,
+                    Palette::new(panel, accent),
                     matte,
                     progress,
                     preview.is_some(),
@@ -224,8 +297,17 @@ struct Palette {
 
 impl Palette {
     fn new(panel: u32, accent: u32) -> Self {
-        let light = (panel >> 16) * 3 + (panel >> 8 & 255) * 6 + (panel & 255) >= 1400;
-        let text = if light { 0x202020 } else { 0xf4f4f4 };
+        let luminance = |color: u32| (color >> 16) * 3 + (color >> 8 & 255) * 6 + (color & 255);
+        let text = if luminance(panel) >= 1400 {
+            0x202020
+        } else {
+            0xf4f4f4
+        };
+        let accent = if luminance(panel).abs_diff(luminance(accent)) < 850 {
+            mix(accent, text, 48)
+        } else {
+            accent
+        };
         Self {
             panel,
             text,
@@ -235,12 +317,8 @@ impl Palette {
             divider: mix(panel, text, 16),
             track: mix(panel, text, 25),
             hover: mix(panel, text, 12),
-            play: mix(panel, text, 16),
-            accent: mix(
-                if light { 0x163e6a } else { 0xe8f3ff },
-                accent,
-                if light { 28 } else { 58 },
-            ),
+            play: mix(panel, accent, 21),
+            accent,
         }
     }
 }
@@ -250,7 +328,7 @@ fn draw(
     width: i32,
     height: i32,
     radius: i32,
-    panel: u32,
+    p: Palette,
     matte: Option<u32>,
     progress: Option<f64>,
     scrubbing: bool,
@@ -260,7 +338,6 @@ fn draw(
     CONFIG.with_borrow(|cfg| {
         SNAPSHOT.with_borrow(|state| unsafe {
             let unit = SAMPLES;
-            let p = Palette::new(panel, cfg.accent);
             let bounds = RECT {
                 left: 0,
                 top: 0,
@@ -361,7 +438,7 @@ fn draw(
                 };
                 let primary = target == Target::Transport(Control::PlayPause);
                 let hot = status == Some(target) && enabled;
-                if hot || (primary && matte.is_none()) {
+                if hot || (enabled && primary && matte.is_none()) {
                     let fill = if primary && hot {
                         mix(p.play, p.accent, 22)
                     } else if primary {

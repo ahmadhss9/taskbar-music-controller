@@ -7,6 +7,7 @@ mod media;
 mod settings;
 mod surface;
 mod taskbar;
+mod tooltip;
 mod tray_bounds;
 mod volume;
 mod widget;

@@ -7,12 +7,42 @@ use windows_sys::{
     w,
 };
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub const DEFAULT_ACCENT: u32 = 0x80C9EA;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
     #[default]
     System,
     Dark,
     Light,
+    Midnight,
+    Moss,
+    Sand,
+    Frost,
+}
+
+impl Theme {
+    pub const ALL: [Self; 7] = [
+        Self::System,
+        Self::Dark,
+        Self::Light,
+        Self::Midnight,
+        Self::Moss,
+        Self::Sand,
+        Self::Frost,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Follow Windows",
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Midnight => "Midnight",
+            Self::Moss => "Moss",
+            Self::Sand => "Sand",
+            Self::Frost => "Frost",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -34,6 +64,8 @@ pub struct Config {
     pub width: u16,
     pub text_size: u16,
     pub accent: u32,
+    pub theme_accent: Option<bool>,
+    pub hover_details: bool,
     pub track_details: bool,
     pub hide_idle: bool,
     pub position: Option<(String, u16)>,
@@ -48,7 +80,9 @@ impl Default for Config {
             scale: 100,
             width: 196,
             text_size: 12,
-            accent: 0x80C9EA,
+            accent: DEFAULT_ACCENT,
+            theme_accent: None,
+            hover_details: true,
             track_details: false,
             hide_idle: false,
             position: None,
@@ -91,10 +125,37 @@ impl Config {
         std::fs::rename(temp, path)
     }
 
-    pub fn light(&self) -> bool {
+    pub fn uses_theme_accent(&self) -> bool {
+        self.theme_accent.unwrap_or(self.accent == DEFAULT_ACCENT)
+    }
+
+    pub fn colors(&self, taskbar: Option<u32>) -> (u32, u32) {
+        let (panel, preset_accent) = match self.theme {
+            Theme::Midnight => (0x172237, 0x8FC6FF),
+            Theme::Moss => (0x202D27, 0xA7DEB8),
+            Theme::Sand => (0xF6EBDD, 0x9E4B29),
+            Theme::Frost => (0xE8F3F6, 0x17697C),
+            _ if self.light() => (0xF3F3F3, 0x176CA2),
+            _ => (0x202020, DEFAULT_ACCENT),
+        };
+        let native = self.theme == Theme::System || matches!(self.finish, Finish::Borderless);
+        let panel = if native {
+            taskbar.unwrap_or(panel)
+        } else {
+            panel
+        };
+        let accent = if self.uses_theme_accent() {
+            preset_accent
+        } else {
+            self.accent
+        };
+        (panel, accent)
+    }
+
+    fn light(&self) -> bool {
         match self.theme {
-            Theme::Dark => false,
-            Theme::Light => true,
+            Theme::Dark | Theme::Midnight | Theme::Moss => false,
+            Theme::Light | Theme::Sand | Theme::Frost => true,
             Theme::System => {
                 let mut value = 0u32;
                 let mut size = 4;
@@ -112,6 +173,29 @@ impl Config {
                 status == 0 && value != 0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Theme};
+
+    #[test]
+    fn older_custom_accents_survive_a_theme_upgrade() {
+        let config: Config =
+            serde_json::from_str(r#"{"theme":"Midnight","accent":660510}"#).unwrap();
+        assert_eq!(config.theme.label(), Theme::Midnight.label());
+        assert_eq!(config.colors(None), (0x172237, 0x0A141E));
+        assert!(config.hover_details);
+    }
+
+    #[test]
+    fn presets_supply_their_own_accent() {
+        let config = Config {
+            theme: Theme::Moss,
+            ..Config::default()
+        };
+        assert_eq!(config.colors(None), (0x202D27, 0xA7DEB8));
     }
 }
 
