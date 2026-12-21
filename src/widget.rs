@@ -406,7 +406,7 @@ fn draw(
                             );
                             continue;
                         }
-                        Glyph::Speaker
+                        Glyph::Speaker(volume::waves(state.playing))
                     }
                     _ => continue,
                 };

@@ -5,7 +5,7 @@ pub enum Glyph {
     Play,
     Pause,
     Next,
-    Speaker,
+    Speaker(usize),
     Music,
 }
 
@@ -70,18 +70,23 @@ const SKIP: &[Segment] = &[
     Z,
 ];
 const SPEAKER: &[Segment] = &[
-    M(5.1, 8.3),
-    L(8.2, 8.3),
-    L(15.4, 3.7),
-    C([16.2, 3.2, 17.3, 3.8, 17.3, 4.8]),
-    L(17.3, 19.2),
-    C([17.3, 20.2, 16.2, 20.8, 15.4, 20.3]),
-    L(8.2, 15.7),
-    L(5.1, 15.7),
-    C([4.2, 15.7, 3.5, 15.0, 3.5, 14.1]),
-    L(3.5, 9.9),
-    C([3.5, 9.0, 4.2, 8.3, 5.1, 8.3]),
+    M(4.0, 8.7),
+    L(7.1, 8.7),
+    L(12.0, 4.9),
+    C([12.6, 4.4, 13.2, 4.8, 13.2, 5.5]),
+    L(13.2, 18.5),
+    C([13.2, 19.2, 12.6, 19.6, 12.0, 19.1]),
+    L(7.1, 15.3),
+    L(4.0, 15.3),
+    C([3.2, 15.3, 2.6, 14.7, 2.6, 13.9]),
+    L(2.6, 10.1),
+    C([2.6, 9.3, 3.2, 8.7, 4.0, 8.7]),
     Z,
+];
+const SPEAKER_WAVES: [[Segment; 2]; 3] = [
+    [M(15.5, 9.3), C([17.0, 10.8, 17.0, 13.2, 15.5, 14.7])],
+    [M(17.5, 7.3), C([20.2, 9.9, 20.2, 14.1, 17.5, 16.7])],
+    [M(19.5, 5.3), C([23.4, 9.0, 23.4, 15.0, 19.5, 18.7])],
 ];
 const MUSIC: &[Segment] = &[
     M(8.8, 6.0),
@@ -102,12 +107,17 @@ const MUSIC: &[Segment] = &[
 ];
 
 pub fn draw(dc: HDC, glyph: Glyph, x: i32, y: i32, size: i32, color: u32) {
+    let outline = matches!(glyph, Glyph::Speaker(_));
+    let waves = match glyph {
+        Glyph::Speaker(waves) => &SPEAKER_WAVES[..waves.min(SPEAKER_WAVES.len())],
+        _ => &[],
+    };
     let (path, mirror, offset) = match glyph {
         Glyph::Previous => (SKIP, true, 0.0),
         Glyph::Next => (SKIP, false, 0.0),
         Glyph::Play => (PLAY, false, -0.5),
         Glyph::Pause => (PAUSE, false, 0.0),
-        Glyph::Speaker => (SPEAKER, false, 1.4),
+        Glyph::Speaker(_) => (SPEAKER, false, [4.0, 2.2, 1.0, 0.0][waves.len()]),
         Glyph::Music => (MUSIC, false, 0.0),
     };
     let point = |px: f32, py: f32| {
@@ -122,7 +132,7 @@ pub fn draw(dc: HDC, glyph: Glyph, x: i32, y: i32, size: i32, color: u32) {
         if BeginPath(dc) == 0 {
             return;
         }
-        for command in path {
+        for command in path.iter().chain(waves.iter().flatten()) {
             match *command {
                 M(x, y) => {
                     let p = point(x, y);
@@ -142,10 +152,26 @@ pub fn draw(dc: HDC, glyph: Glyph, x: i32, y: i32, size: i32, color: u32) {
             }
         }
         EndPath(dc);
-        let brush = CreateSolidBrush(color);
-        let previous = SelectObject(dc, brush);
-        FillPath(dc);
-        SelectObject(dc, previous);
-        DeleteObject(brush);
+        if outline {
+            let brush = LOGBRUSH {
+                lbStyle: BS_SOLID,
+                lbColor: color,
+                lbHatch: 0,
+            };
+            let width = (size * 7 / 100).max(1) as u32;
+            let pen = ExtCreatePen(PS_GEOMETRIC as u32, width, &brush, 0, std::ptr::null());
+            if !pen.is_null() {
+                let previous = SelectObject(dc, pen);
+                StrokePath(dc);
+                SelectObject(dc, previous);
+                DeleteObject(pen);
+            }
+        } else {
+            let brush = CreateSolidBrush(color);
+            let previous = SelectObject(dc, brush);
+            FillPath(dc);
+            SelectObject(dc, previous);
+            DeleteObject(brush);
+        }
     }
 }

@@ -189,11 +189,13 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_TIMER => {
                 sync(None);
-                if SNAPSHOT.with_borrow(|state| state.playing && state.timeline.is_some())
-                    && !WIDGET.get().is_null()
-                    && IsWindowVisible(WIDGET.get()) != 0
-                {
-                    repaint();
+                let (playing, timeline) =
+                    SNAPSHOT.with_borrow(|state| (state.playing, state.timeline.is_some()));
+                if playing && !WIDGET.get().is_null() && IsWindowVisible(WIDGET.get()) != 0 {
+                    let waves_changed = volume::refresh();
+                    if waves_changed || timeline {
+                        repaint();
+                    }
                 }
             }
             WM_DISPLAYCHANGE => sync(None),
@@ -207,6 +209,7 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 repaint();
             }
             media::READY => {
+                let was_playing = SNAPSHOT.with_borrow(|state| state.playing);
                 MEDIA.with_borrow(|media| {
                     if let Some((_, inbox)) = media {
                         SNAPSHOT.with_borrow_mut(|state| {
@@ -219,6 +222,10 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         });
                     }
                 });
+
+                if !was_playing && SNAPSHOT.with_borrow(|state| state.playing) {
+                    volume::refresh();
+                }
                 sync(None);
                 repaint();
             }
@@ -278,7 +285,7 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == VOLUME_FEEDBACK_TIMER => {
                 if volume::feedback().is_none() {
                     KillTimer(hwnd, VOLUME_FEEDBACK_TIMER);
-                    volume::clear();
+                    volume::clear_feedback();
                     repaint();
                 }
             }
