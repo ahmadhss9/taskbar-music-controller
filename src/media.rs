@@ -3,7 +3,7 @@ use std::{
     path::Path,
     ptr::null_mut,
     sync::mpsc::{self, Receiver, Sender},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Foundation::TypedEventHandler,
@@ -26,8 +26,8 @@ use windows_sys::Win32::{
     },
     UI::{
         Shell::{
-            SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_PIDL, SHGFI_SMALLICON,
-            SHGetFileInfoW, SHParseDisplayName,
+            SHFILEINFOW, SHGFI_DISPLAYNAME, SHGFI_ICON, SHGFI_PIDL, SHGetFileInfoW,
+            SHParseDisplayName,
         },
         WindowsAndMessaging::{DestroyIcon, HICON, PostMessageW, WM_APP},
     },
@@ -46,6 +46,8 @@ pub enum Request {
     SessionsChanged,
     TrackChanged(usize),
     PlaybackChanged(usize),
+    TimelineChanged(usize),
+    Seek(usize, u64, f64),
     Select(Option<usize>),
     Control(usize, Control),
 }
@@ -55,7 +57,7 @@ pub struct Source {
     pub name: String,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Track {
     pub title: String,
     pub artist: String,
@@ -74,6 +76,8 @@ pub struct Snapshot {
     pub toggle: bool,
     pub next: bool,
     pub ready: bool,
+    pub revision: u64,
+    pub timeline: Option<Timeline>,
 }
 
 impl Snapshot {
@@ -83,6 +87,82 @@ impl Snapshot {
             Control::PlayPause => self.toggle,
             Control::Next => self.next,
         }
+    }
+}
+
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
+const WINDOWS_EPOCH_SECONDS: u64 = 11_644_473_600;
+
+#[derive(Clone)]
+pub struct Timeline {
+    start: i64,
+    end: i64,
+    position: f64,
+    sampled: Instant,
+    rate: f64,
+    seek_range: Option<(i64, i64)>,
+}
+
+impl Timeline {
+    fn read(session: &Session, rate: f64, can_seek: bool) -> Option<Self> {
+        let timeline = session.GetTimelineProperties().ok()?;
+        let start = timeline.StartTime().ok()?.Duration;
+        let end = timeline.EndTime().ok()?.Duration;
+        if end <= start {
+            return None;
+        }
+        let position = timeline.Position().ok()?.Duration;
+        let sampled = Instant::now();
+        let last_updated = timeline
+            .LastUpdatedTime()
+            .ok()
+            .map_or(0, |time| time.UniversalTime);
+        let elapsed_ticks = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .filter(|_| last_updated > 0)
+            .map_or(0.0, |now| {
+                let ticks = (now.as_secs_f64() + WINDOWS_EPOCH_SECONDS as f64) * TICKS_PER_SECOND;
+                (ticks - last_updated as f64).max(0.0)
+            });
+        let seek_range = can_seek.then(|| {
+            let min = timeline
+                .MinSeekTime()
+                .ok()
+                .map_or(start, |time| time.Duration)
+                .max(start);
+            let max = timeline
+                .MaxSeekTime()
+                .ok()
+                .map_or(end, |time| time.Duration)
+                .min(end);
+            if max > min { (min, max) } else { (start, end) }
+        });
+        Some(Self {
+            start,
+            end,
+            sampled,
+            rate,
+            seek_range,
+            position: (position as f64 + elapsed_ticks * rate).clamp(start as f64, end as f64),
+        })
+    }
+
+    pub fn fraction(&self) -> f64 {
+        let position =
+            self.position + self.sampled.elapsed().as_secs_f64() * self.rate * TICKS_PER_SECOND;
+        ((position - self.start as f64) / (self.end as f64 - self.start as f64)).clamp(0.0, 1.0)
+    }
+
+    pub fn seekable(&self) -> bool {
+        self.seek_range.is_some()
+    }
+
+    fn target(&self, fraction: f64) -> Option<i64> {
+        let (min, max) = self.seek_range?;
+        let fraction = fraction.clamp(0.0, 1.0);
+        let position = self.start as f64 + fraction * (self.end as f64 - self.start as f64);
+        Some((position.round() as i64).clamp(min, max))
     }
 }
 
@@ -105,6 +185,7 @@ struct Entry {
     name: String,
     track_event: Option<i64>,
     playback_event: Option<i64>,
+    timeline_event: Option<i64>,
 }
 
 impl Drop for Entry {
@@ -114,6 +195,9 @@ impl Drop for Entry {
         }
         if let Some(token) = self.playback_event {
             let _ = self.session.RemovePlaybackInfoChanged(token);
+        }
+        if let Some(token) = self.timeline_event {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
         }
     }
 }
@@ -137,6 +221,7 @@ struct State {
     manual: Option<usize>,
     active: Option<usize>,
     track: Track,
+    revision: u64,
 }
 
 impl State {
@@ -178,6 +263,13 @@ impl State {
                     Ok(())
                 }))
                 .ok();
+            let tx = events.clone();
+            let timeline_event = session
+                .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                    let _ = tx.send(Request::TimelineChanged(key));
+                    Ok(())
+                }))
+                .ok();
             self.entries.push(Entry {
                 key,
                 session,
@@ -185,6 +277,7 @@ impl State {
                 name,
                 track_event,
                 playback_event,
+                timeline_event,
             });
         }
         if let Some(key) = self.manual
@@ -235,21 +328,36 @@ impl State {
         if let Some(entry) = entry {
             if changed {
                 snapshot.icon = Icon(
-                    shell_info(&entry.app_id, SHGFI_ICON | SHGFI_SMALLICON)
-                        .map_or(0, |info| info.hIcon as usize),
+                    shell_info(&entry.app_id, SHGFI_ICON).map_or(0, |info| info.hIcon as usize),
                 );
             }
             if changed || refresh_track {
-                self.track = track(&entry.session);
+                let updated = track(&entry.session);
+                if changed || self.track != updated {
+                    self.revision += 1;
+                }
+                self.track = updated;
             }
-            snapshot.track = Track {
-                title: self.track.title.clone(),
-                artist: self.track.artist.clone(),
-            };
+            snapshot.revision = self.revision;
+            snapshot.track = self.track.clone();
             snapshot.name = entry.name.clone();
             if let Ok(info) = entry.session.GetPlaybackInfo() {
                 snapshot.playing = info.PlaybackStatus().ok() == Some(Status::Playing);
-                if let Ok(controls) = info.Controls() {
+                let controls = info.Controls().ok();
+                let rate = if snapshot.playing {
+                    info.PlaybackRate()
+                        .and_then(|rate| rate.Value())
+                        .ok()
+                        .filter(|rate| rate.is_finite())
+                        .unwrap_or(1.0)
+                } else {
+                    0.0
+                };
+                let can_seek = controls
+                    .as_ref()
+                    .is_some_and(|controls| controls.IsPlaybackPositionEnabled().unwrap_or(false));
+                snapshot.timeline = Timeline::read(&entry.session, rate, can_seek);
+                if let Some(controls) = controls {
                     snapshot.previous = controls.IsPreviousEnabled().unwrap_or(false);
                     snapshot.next = controls.IsNextEnabled().unwrap_or(false);
                     snapshot.toggle = controls.IsPlayPauseToggleEnabled().unwrap_or(false)
@@ -293,11 +401,14 @@ fn run(hwnd: usize, inbox: Receiver<Request>, events: Sender<Request>, outbox: S
         manual: None,
         active: None,
         track: Track::default(),
+        revision: 0,
     };
     state.rebind(&manager, &events);
     let mut refresh_track = true;
     loop {
-        if outbox.send(state.update(&manager, refresh_track)).is_err() {
+        let snapshot = state.update(&manager, refresh_track);
+        let timeline = snapshot.timeline.clone();
+        if outbox.send(snapshot).is_err() {
             break;
         }
         if unsafe { PostMessageW(hwnd as _, READY, 0, 0) } == 0 {
@@ -309,7 +420,21 @@ fn run(hwnd: usize, inbox: Receiver<Request>, events: Sender<Request>, outbox: S
             match request {
                 Request::SessionsChanged => state.rebind(&manager, &events),
                 Request::TrackChanged(key) if Some(key) == state.active => refresh_track = true,
-                Request::PlaybackChanged(key) if Some(key) == state.active => {}
+                Request::PlaybackChanged(key) | Request::TimelineChanged(key)
+                    if Some(key) == state.active => {}
+                Request::Seek(key, revision, fraction)
+                    if Some(key) == state.active && revision == state.revision =>
+                {
+                    if let Some(entry) = state.entries.iter().find(|entry| entry.key == key)
+                        && let Some(position) =
+                            timeline.as_ref().and_then(|time| time.target(fraction))
+                    {
+                        let _ = entry
+                            .session
+                            .TryChangePlaybackPositionAsync(position)
+                            .and_then(|op| op.join());
+                    }
+                }
                 Request::Select(key)
                     if key.is_none()
                         || state.entries.iter().any(|entry| Some(entry.key) == key) =>

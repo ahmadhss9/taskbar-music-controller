@@ -1,5 +1,5 @@
 use crate::{
-    config::{self, CONFIG, Config, Theme, wide},
+    config::{self, CONFIG, Config, Finish, Theme, wide},
     taskbar,
 };
 use std::{
@@ -34,6 +34,7 @@ const DETAILS: i32 = 18;
 const HIDE: i32 = 19;
 const STARTUP: i32 = 20;
 const DEFAULTS: usize = 21;
+const FINISH: i32 = 22;
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -71,7 +72,7 @@ pub fn open(owner: HWND) {
                 left: 0,
                 top: 0,
                 right: scale(400),
-                bottom: scale(386),
+                bottom: scale(417),
             };
             AdjustWindowRectExForDpi(&mut bounds, style, 0, ex, dpi);
             let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
@@ -189,19 +190,34 @@ fn build(hwnd: HWND) {
             child
         };
         let left = 20;
-        add(w!("STATIC"), w!("Theme"), 0, left, 19, 150, 23, 0);
-        let combo = add(
-            w!("COMBOBOX"),
-            w!(""),
-            WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-            212,
-            16,
-            167,
-            102,
-            THEME,
-        );
-        for label in [w!("Follow Windows"), w!("Dark"), w!("Light")] {
-            SendMessageW(combo, CB_ADDSTRING, 0, label as _);
+        for (label, y, id, options) in [
+            (
+                w!("Colors"),
+                16,
+                THEME,
+                [w!("Follow Windows"), w!("Dark"), w!("Light")],
+            ),
+            (
+                w!("Finish"),
+                47,
+                FINISH,
+                [w!("Solid"), w!("Glass"), w!("Translucent")],
+            ),
+        ] {
+            add(w!("STATIC"), label, 0, left, y + 3, 150, 23, 0);
+            let combo = add(
+                w!("COMBOBOX"),
+                w!(""),
+                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+                212,
+                y,
+                167,
+                102,
+                id,
+            );
+            for option in options {
+                SendMessageW(combo, CB_ADDSTRING, 0, option as _);
+            }
         }
         for (index, (name, id)) in [
             (w!("Widget scale (%)"), SIZE),
@@ -213,7 +229,7 @@ fn build(hwnd: HWND) {
         .into_iter()
         .enumerate()
         {
-            let y = 49 + index as i32 * 31;
+            let y = 80 + index as i32 * 31;
             add(w!("STATIC"), name, 0, left, y + 3, 180, 22, 0);
             let style = WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32;
             add(w!("EDIT"), w!(""), style, 212, y, 167, 24, id);
@@ -232,7 +248,7 @@ fn build(hwnd: HWND) {
                 label,
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 left,
-                211 + index as i32 * 29,
+                242 + index as i32 * 29,
                 355,
                 24,
                 id,
@@ -243,7 +259,7 @@ fn build(hwnd: HWND) {
             w!("Defaults"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             left,
-            341,
+            372,
             83,
             30,
             DEFAULTS as i32,
@@ -253,7 +269,7 @@ fn build(hwnd: HWND) {
             w!("Cancel"),
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             215,
-            341,
+            372,
             78,
             30,
             2,
@@ -263,7 +279,7 @@ fn build(hwnd: HWND) {
             w!("Save"),
             WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
             301,
-            341,
+            372,
             78,
             30,
             1,
@@ -279,7 +295,13 @@ fn fill(hwnd: HWND, c: &Config) {
             Theme::Dark => 1,
             Theme::Light => 2,
         };
+        let finish = match c.finish {
+            Finish::Solid => 0,
+            Finish::Glass => 1,
+            Finish::Translucent => 2,
+        };
         SendDlgItemMessageW(hwnd, THEME, CB_SETCURSEL, theme, 0);
+        SendDlgItemMessageW(hwnd, FINISH, CB_SETCURSEL, finish, 0);
         for (id, value) in [
             (SIZE, c.scale.to_string()),
             (WIDTH, c.width.to_string()),
@@ -325,11 +347,16 @@ fn save(hwnd: HWND) -> Result<(), String> {
     next.accent = u32::from_str_radix(hex, 16)
         .ok()
         .filter(|_| hex.len() == 6)
-        .ok_or("Enter an accent color with six hex digits, such as #99E9BD.")?;
+        .ok_or("Enter an accent color with six hex digits, such as #80C9EA.")?;
     next.theme = match unsafe { SendDlgItemMessageW(hwnd, THEME, CB_GETCURSEL, 0, 0) } {
         1 => Theme::Dark,
         2 => Theme::Light,
         _ => Theme::System,
+    };
+    next.finish = match unsafe { SendDlgItemMessageW(hwnd, FINISH, CB_GETCURSEL, 0, 0) } {
+        0 => Finish::Solid,
+        2 => Finish::Translucent,
+        _ => Finish::Glass,
     };
     next.app_icon = checked(ICON);
     next.track_details = checked(DETAILS);

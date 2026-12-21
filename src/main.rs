@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod icons;
 mod media;
 mod settings;
+mod surface;
 mod taskbar;
 mod tray_bounds;
 mod volume;

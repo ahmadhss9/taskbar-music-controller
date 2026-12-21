@@ -25,7 +25,13 @@ use windows_sys::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
                 SetProcessDpiAwarenessContext,
             },
-            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            Input::{
+                KeyboardAndMouse::{ReleaseCapture, SetCapture},
+                Touch::{
+                    CloseGestureInfoHandle, GESTURECONFIG, GESTUREINFO, GID_ZOOM, GetGestureInfo,
+                    SetGestureConfig,
+                },
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -36,6 +42,8 @@ const CONTROLLER_CLASS: *const u16 = w!("TaskbarMusic.Controller");
 const WIDGET_CLASS: *const u16 = w!("TaskbarMusic.Widget");
 const OPEN_SETTINGS: u32 = WM_APP + 2;
 pub const APPLY: u32 = WM_APP + 3;
+const VOLUME_FEEDBACK_TIMER: usize = 2;
+const GC_ZOOM: u32 = 1;
 
 #[derive(Clone, Copy)]
 struct Area {
@@ -56,6 +64,14 @@ struct Press {
     grab: i32,
     target: Option<widget::Target>,
     moved: bool,
+    seek: Option<Seek>,
+}
+
+#[derive(Clone, Copy)]
+struct Seek {
+    key: usize,
+    revision: u64,
+    fraction: f64,
 }
 
 thread_local! {
@@ -63,6 +79,7 @@ thread_local! {
     static CONTROLLER: Cell<HWND> = const { Cell::new(null_mut()) };
     static SHELL_CREATED: Cell<u32> = const { Cell::new(0) };
     static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
+    static PINCH_DISTANCE: Cell<Option<u64>> = const { Cell::new(None) };
     static MEDIA: RefCell<Option<(Sender<Request>, Receiver<Snapshot>)>> = const { RefCell::new(None) };
     pub static SNAPSHOT: RefCell<Snapshot> = RefCell::new(Snapshot::default());
 }
@@ -100,7 +117,7 @@ pub fn run() {
 unsafe fn run_windows(open_settings: bool) {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        if !settings::register() || !volume::register() {
+        if !settings::register() {
             return;
         }
         let instance = GetModuleHandleW(null());
@@ -142,7 +159,7 @@ unsafe fn run_windows(open_settings: bool) {
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if !settings::handle_keys(&msg) && !volume::handle_keys(&msg) {
+            if !settings::handle_keys(&msg) {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -162,7 +179,16 @@ unsafe extern "system" fn controller(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     return -1;
                 }
             }
-            WM_TIMER | WM_DISPLAYCHANGE => sync(None),
+            WM_TIMER => {
+                sync(None);
+                if SNAPSHOT.with_borrow(|state| state.playing && state.timeline.is_some())
+                    && !WIDGET.get().is_null()
+                    && IsWindowVisible(WIDGET.get()) != 0
+                {
+                    repaint();
+                }
+            }
+            WM_DISPLAYCHANGE => sync(None),
             m if m != 0 && m == SHELL_CREATED.get() => sync(None),
             WM_SETTINGCHANGE | WM_THEMECHANGED | APPLY => {
                 sync(None);
@@ -215,34 +241,86 @@ fn send(request: Request) {
 unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_CREATE => {
+                let config = GESTURECONFIG {
+                    dwID: GID_ZOOM,
+                    dwWant: GC_ZOOM,
+                    dwBlock: 0,
+                };
+                SetGestureConfig(hwnd, 0, 1, &config, std::mem::size_of_val(&config) as u32);
+            }
             WM_PAINT => widget::paint(hwnd),
+            WM_MOUSEWHEEL | WM_POINTERWHEEL => {
+                if widget::target(hwnd, message_point(lp)) == Some(widget::Target::Volume) {
+                    let delta = ((wp >> 16) as i16) as f32;
+                    adjust_volume(hwnd, delta / f32::from(WHEEL_DELTA as u16) * 2.0);
+                } else {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+            }
+            WM_GESTURE => {
+                if !handle_pinch(hwnd, lp) {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
+            }
+            WM_TIMER if wp == VOLUME_FEEDBACK_TIMER => {
+                if volume::feedback().is_none() {
+                    KillTimer(hwnd, VOLUME_FEEDBACK_TIMER);
+                    volume::clear();
+                    repaint();
+                }
+            }
             WM_ERASEBKGND => return 1,
             WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
             WM_DPICHANGED => {
                 PostMessageW(CONTROLLER.get(), WM_DISPLAYCHANGE, 0, 0);
             }
             WM_LBUTTONDOWN => {
-                if let (Some(cursor), Some(bounds)) = (cursor(), rect(hwnd)) {
+                if let Some(bounds) = rect(hwnd) {
+                    let local = message_point(lp);
+                    let cursor = POINT {
+                        x: bounds.left + local.x,
+                        y: bounds.top + local.y,
+                    };
+                    let target = widget::target(hwnd, cursor);
+                    let seek = (target == Some(widget::Target::Timeline))
+                        .then(|| begin_seek(hwnd, cursor.x))
+                        .flatten();
                     PRESS.set(Some(Press {
                         start: cursor,
-                        grab: cursor.x - bounds.left,
-                        target: widget::target(hwnd, cursor),
+                        grab: local.x,
+                        target,
                         moved: false,
+                        seek,
                     }));
                     SetCapture(hwnd);
+                    if seek.is_some() {
+                        repaint();
+                    }
                 }
             }
             WM_MOUSEMOVE => {
-                if let (Some(mut press), Some(cursor)) = (PRESS.get(), cursor()) {
-                    press.moved |= (press.start.x - cursor.x).abs() >= GetSystemMetrics(SM_CXDRAG);
-                    PRESS.set(Some(press));
-                    if press.moved
-                        && let Some(area) = area(GetWindow(hwnd, GW_OWNER))
-                    {
-                        place(hwnd, area, cursor.x - press.grab);
-                    }
-                }
                 if let Some(cursor) = cursor() {
+                    if let Some(mut press) = PRESS.get() {
+                        if press.target == Some(widget::Target::Timeline) {
+                            if let (Some(seek), Some(fraction)) =
+                                (press.seek.as_mut(), widget::seek_fraction(hwnd, cursor.x))
+                            {
+                                seek.fraction = fraction;
+                                PRESS.set(Some(press));
+                                repaint();
+                            }
+                        } else {
+                            press.moved |=
+                                (press.start.x - cursor.x).abs() >= GetSystemMetrics(SM_CXDRAG);
+                            PRESS.set(Some(press));
+                            if press.moved
+                                && let Some(area) = area(GetWindow(hwnd, GW_OWNER))
+                            {
+                                place(hwnd, area, cursor.x - press.grab);
+                            }
+                        }
+                    }
                     widget::hover(hwnd, widget::target(hwnd, cursor));
                 }
             }
@@ -251,7 +329,12 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let press = PRESS.replace(None);
                 ReleaseCapture();
                 if let (Some(press), Some(cursor)) = (press, cursor()) {
-                    if press.moved {
+                    if let Some(seek) = press.seek {
+                        if let Some(fraction) = widget::seek_fraction(hwnd, cursor.x) {
+                            send(Request::Seek(seek.key, seek.revision, fraction));
+                        }
+                        repaint();
+                    } else if press.moved {
                         finish_drag(hwnd, press, cursor);
                     } else if press.target == widget::target(hwnd, cursor) {
                         match press.target {
@@ -264,18 +347,26 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                                     }
                                 });
                             }
-                            Some(widget::Target::Volume) => volume::open(CONTROLLER.get(), hwnd),
                             Some(widget::Target::Source) => source_menu(hwnd),
-                            None => {}
+                            _ => {}
                         }
                     }
                 }
             }
-            WM_CAPTURECHANGED => PRESS.set(None),
+            WM_CAPTURECHANGED => {
+                if PRESS
+                    .replace(None)
+                    .is_some_and(|press| press.seek.is_some())
+                {
+                    repaint();
+                }
+            }
             WM_RBUTTONUP => context_menu(hwnd),
             WM_NCDESTROY => {
                 if WIDGET.get() == hwnd {
                     WIDGET.set(null_mut());
+                    PINCH_DISTANCE.set(None);
+                    volume::clear();
                     widget::hover(hwnd, None);
                 }
                 return DefWindowProcW(hwnd, msg, wp, lp);
@@ -284,6 +375,80 @@ unsafe extern "system" fn widget_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         0
     }
+}
+
+fn message_point(value: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(value as i16),
+        y: i32::from((value >> 16) as i16),
+    }
+}
+
+fn begin_seek(hwnd: HWND, x: i32) -> Option<Seek> {
+    let fraction = widget::seek_fraction(hwnd, x)?;
+    SNAPSHOT.with_borrow(|state| {
+        if !state.timeline.as_ref()?.seekable() {
+            return None;
+        }
+        Some(Seek {
+            key: state.selected?,
+            revision: state.revision,
+            fraction,
+        })
+    })
+}
+
+pub fn seek_preview() -> Option<f64> {
+    let seek = PRESS.get()?.seek?;
+    SNAPSHOT.with_borrow(|state| {
+        (state.selected == Some(seek.key) && state.revision == seek.revision)
+            .then_some(seek.fraction)
+    })
+}
+
+fn adjust_volume(hwnd: HWND, delta: f32) {
+    if PRESS.get().is_none() && volume::adjust(delta) {
+        unsafe { SetTimer(hwnd, VOLUME_FEEDBACK_TIMER, volume::FEEDBACK_MS, None) };
+        repaint();
+    }
+}
+
+fn handle_pinch(hwnd: HWND, lp: LPARAM) -> bool {
+    let handle = lp as _;
+    let mut info = GESTUREINFO {
+        cbSize: std::mem::size_of::<GESTUREINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if GetGestureInfo(handle, &mut info) == 0 || info.dwID != GID_ZOOM {
+            return false;
+        }
+        let distance = info.ullArguments;
+        if info.dwFlags & GF_BEGIN != 0 {
+            let center = POINT {
+                x: i32::from(info.ptsLocation.x),
+                y: i32::from(info.ptsLocation.y),
+            };
+            let over_speaker = widget::target(hwnd, center) == Some(widget::Target::Volume);
+            PINCH_DISTANCE.set((over_speaker && distance > 0).then_some(distance));
+            if PINCH_DISTANCE.get().is_none() {
+                return false;
+            }
+        }
+        let Some(previous) = PINCH_DISTANCE.get() else {
+            return false;
+        };
+        if distance > 0 {
+            let change = ((distance as f32 / previous as f32).ln() * 48.0).clamp(-15.0, 15.0);
+            adjust_volume(hwnd, change);
+            PINCH_DISTANCE.set(Some(distance));
+        }
+        if info.dwFlags & GF_END != 0 {
+            PINCH_DISTANCE.set(None);
+        }
+        CloseGestureInfoHandle(handle);
+    }
+    true
 }
 
 fn finish_drag(hwnd: HWND, press: Press, cursor: POINT) {
@@ -526,8 +691,6 @@ fn place(hwnd: HWND, area: Area, x: i32) {
         let same_size = existing
             .is_some_and(|r| r.right - r.left == area.width && r.bottom - r.top == area.height);
         let shown = IsWindowVisible(hwnd) != 0;
-        let opacity = CONFIG.with_borrow(|c| c.opacity);
-        widget::shape(hwnd, area.width, area.height, opacity);
         if shown && same_size && existing.is_some_and(|r| r.left == x && r.top == area.top) {
             return;
         }
@@ -583,8 +746,13 @@ fn area(bar: HWND) -> Option<Area> {
         let scale = |value: i32| (value * dpi + 48) / 96;
         let (width, percentage, details) =
             CONFIG.with_borrow(|c| (i32::from(c.width), i32::from(c.scale), c.track_details));
-        let width = scale(if details { width } else { 164 }) * percentage / 100;
-        let height = (scale(34) * percentage / 100).min(bar_height - scale(6));
+        let width = scale(if details {
+            width
+        } else {
+            widget::COMPACT_WIDTH
+        }) * percentage
+            / 100;
+        let height = (scale(widget::HEIGHT) * percentage / 100).min(bar_height - scale(6));
         let screen_y = screen.top.max(monitor.top);
         let visible = screen.bottom.min(monitor.bottom) - screen_y;
         if height < scale(15) || visible < height {

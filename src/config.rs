@@ -15,10 +15,19 @@ pub enum Theme {
     Light,
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub enum Finish {
+    Solid,
+    #[default]
+    Glass,
+    Translucent,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub theme: Theme,
+    pub finish: Finish,
     pub opacity: u8,
     pub scale: u16,
     pub width: u16,
@@ -34,11 +43,12 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             theme: Theme::System,
+            finish: Finish::Glass,
             opacity: 100,
             scale: 100,
             width: 228,
             text_size: 12,
-            accent: 0x99E9BD,
+            accent: 0x80C9EA,
             app_icon: true,
             track_details: false,
             hide_idle: false,
