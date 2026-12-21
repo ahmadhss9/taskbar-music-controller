@@ -84,9 +84,9 @@ const SPEAKER: &[Segment] = &[
     Z,
 ];
 const SPEAKER_WAVES: [[Segment; 2]; 3] = [
-    [M(15.5, 9.3), C([17.0, 10.8, 17.0, 13.2, 15.5, 14.7])],
-    [M(17.5, 7.3), C([20.2, 9.9, 20.2, 14.1, 17.5, 16.7])],
-    [M(19.5, 5.3), C([23.4, 9.0, 23.4, 15.0, 19.5, 18.7])],
+    [M(15.6, 9.3), C([16.8, 10.8, 16.8, 13.2, 15.6, 14.7])],
+    [M(18.8, 7.2), C([20.0, 9.8, 20.0, 14.2, 18.8, 16.8])],
+    [M(22.0, 5.1), C([23.2, 8.8, 23.2, 15.2, 22.0, 18.9])],
 ];
 const MUSIC: &[Segment] = &[
     M(8.8, 6.0),
@@ -117,7 +117,7 @@ pub fn draw(dc: HDC, glyph: Glyph, x: i32, y: i32, size: i32, color: u32) {
         Glyph::Next => (SKIP, false, 0.0),
         Glyph::Play => (PLAY, false, -0.5),
         Glyph::Pause => (PAUSE, false, 0.0),
-        Glyph::Speaker(_) => (SPEAKER, false, [4.0, 2.2, 1.0, 0.0][waves.len()]),
+        Glyph::Speaker(_) => (SPEAKER, false, [4.0, 2.3, 0.8, -0.5][waves.len()]),
         Glyph::Music => (MUSIC, false, 0.0),
     };
     let point = |px: f32, py: f32| {

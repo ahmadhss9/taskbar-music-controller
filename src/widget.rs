@@ -378,7 +378,14 @@ fn draw(
                     );
                 }
                 let ink = rgb(if enabled { p.text } else { p.disabled });
-                let icon_size = height * if primary { 41 } else { 39 } / 100;
+                let icon_size = if target == Target::Volume {
+                    // At compact scales, reserve a little extra space for distinct wave strokes.
+                    let slot = (layout.controls_right - layout.controls_left) / 4;
+                    let compact_size = (height * 54 / 100).min(22 * unit).min(slot - 2 * unit);
+                    (height * 39 / 100).max(compact_size)
+                } else {
+                    height * if primary { 41 } else { 39 } / 100
+                };
                 let glyph = match target {
                     Target::Transport(Control::Previous) => Glyph::Previous,
                     Target::Transport(Control::Next) => Glyph::Next,
